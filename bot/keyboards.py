@@ -4,6 +4,7 @@ Callback data format: ``<action>|<stack>``. Telegram callback data is
 client-forgeable, so ``decode`` is the security boundary: unknown actions
 and non-allowlisted stacks are rejected with ``CallbackError``.
 """
+
 from __future__ import annotations
 
 from collections.abc import Sequence

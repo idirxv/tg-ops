@@ -10,8 +10,8 @@ Status legend:
 | Dot | Meaning |
 |-----|---------|
 | 🟢 | all containers of stack running |
-| 🟡 | some containers running, some not (degraded) |
-| 🔴 | no container running |
+| 🟡 | some containers running, or any restarting/paused (degraded) |
+| 🔴 | no container running or degraded |
 
 ## How it works
 
@@ -25,10 +25,8 @@ Status legend:
   (`GET /api/stacks`, `POST /api/stacks/{name}/start|stop|restart`) with a
   `Bearer dh_…` API token. Bot **never touches Docker socket**.
 - `/ping` replies `Pong` — liveness check.
-- `/claude` (optional, see [Claude sessions](#claude-sessions)) lists the
-  Claude Code sessions running on the Claude Host, with buttons to close
-  one, resume or discard one the host stopped, open a new one in a chosen
-  folder, or update Claude Code.
+- `/status` reports bot delivery mode (`polling` / `webhook`), uptime,
+  Dockhand reachability, and a summary of allowlisted stacks.
 - `/docker` shows one button per allowlisted stack with status dot.
   Tapping stack opens detail view (per-container states) with actions
   valid for its state: **Start** when stopped, **Stop / Restart** when
@@ -43,8 +41,9 @@ Status legend:
 
 1. Message [@BotFather](https://t.me/BotFather), send `/newbot`, follow
    prompts, copy token.
-2. Optional: `/setcommands` with `docker - list stacks` and
-   `ping - liveness check` for nicer menu (`/start` also lists stacks).
+2. Optional: `/setcommands` with `docker - list stacks`,
+   `status - bot and Dockhand status`, and `ping - liveness check` for a
+   nicer menu (`/start` also lists stacks).
 3. Recommended: `/setjoingroups` → **Disable**, so nobody can add the bot
    to a group, unless you really want to use it from a group (see
    [Security](#security)).
@@ -91,50 +90,13 @@ host IP and Dockhand's published port instead.
 | `ALLOWED_CHAT_IDS` | yes | Comma-separated Telegram chat IDs (integers) |
 | `ALLOWED_STACKS` | yes | Comma-separated stack names bot may control |
 | `DOCKHAND_ENV` | yes | Numeric Dockhand environment id — `GET /api/environments` returns it as `id`. Dockhand scopes `/api/stacks` by this; missing or non-numeric value returns empty list |
-| `CLAUDE_CONTROL_URL` | no | Base URL of the Claude Host control service, e.g. `http://claude-code:8080`. Set together with `CLAUDE_CONTROL_TOKEN` to enable `/claude` |
-| `CLAUDE_CONTROL_TOKEN` | no | Bearer token the control service expects; must equal the `claude-code` stack's `CLAUDE_CONTROL_TOKEN` |
-| `LOG_LEVEL` | no | `DEBUG`, `INFO` (default), `WARNING`, `ERROR` |
+| `LOG_LEVEL` | no | `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, `CRITICAL` |
 | `BOT_MODE` | no | `polling` (default) or `webhook` |
 | `WEBHOOK_URL` | webhook mode | Full public URL incl. path, `https://` only, e.g. `https://tgbot.example.com/telegram` |
 | `WEBHOOK_SECRET` | webhook mode | 1–256 chars of `A-Za-z0-9_-`; generate with `openssl rand -hex 32` |
 | `WEBHOOK_PORT` | no | Listen port, default `5555`; compose publishes on `127.0.0.1:5555`. Override only together with compose port mapping and tunnel's service URL |
 
 Bad or missing config makes container exit immediately with clear error message.
-
-## Claude sessions
-
-`/claude` manages Claude Code **sessions** on the Claude Host (the
-`claude-code` container). The bot lists, opens, closes, resumes and
-discards them; the conversation itself stays in the Claude app, where each
-session appears through Remote Control.
-
-- **List**: one button per running session, `⚙️` working or `💤` idle, with
-  its folder. Tap one to close it (asks first; the conversation is kept and
-  can be resumed from the Claude app).
-- **Resume**: a session whose process is gone without being closed (Claude
-  Code retiring it while memory runs low, the host restarting, a reboot) is
-  **Retired**. When any are, a `⏸️ Sessions Retired (N)` button opens a
-  screen listing them, each with a `▶️` button. Tapping it restarts the
-  session on the installed version, keeping its conversation; it can then be
-  answered from the Claude app and closed.
-- **Discard**: the `🗑` next to a Retired session deletes it for good,
-  conversation included (asks first). The screen stays on the Retired list
-  while any are left, otherwise it goes back to the main one. A running
-  session can't be discarded: close it instead.
-- **New**: pick the workspace root or a folder directly under it. Only
-  folders that already exist are offered.
-- **Check update**: shows the Claude Code version the host starts new
-  sessions with, and the newest release on its update channel. When a newer
-  one exists, **Update** installs it right away (Claude Code also updates
-  itself in the background). Running sessions keep their version until
-  closed; the result says how many.
-- The bot talks to a small HTTP service baked into the `claude-code` image
-  (see [ADR 0001](docs/adr/0001-claude-host-control-service.md)) over a
-  shared Docker network, authenticated with `CLAUDE_CONTROL_TOKEN`. Both
-  stacks must join the same external network (`shared_network` in the
-  compose files). Leave both variables unset to disable the feature.
-- If Claude is not logged in on the host, the list says so; log in from the
-  host's terminal.
 
 ## Webhook mode (Cloudflare Tunnel)
 
@@ -187,13 +149,6 @@ webhook automatically when polling starts.
 - **Stack allowlist**: bot can only see and act on `ALLOWED_STACKS`.
   Check runs server-side on every button press — inline button data is
   client-forgeable, never trusted.
-- **Claude sessions**: `/claude` follows the same chat allowlist. Closing
-  and discarding need a confirm tap, and the folder list is read from the
-  host on every open, so a forged button can't reach outside the workspace.
-  Update always installs the newest release, never a version named in the
-  button.
-  Open, close, resume, discard and update are written to the audit log like stack actions. The control token
-  can open sessions on the host, so treat it like the Dockhand token.
 - **No Docker socket**: bot only talks to Dockhand API. Note that the
   Dockhand API token is still a powerful credential: it carries the
   permissions of the Dockhand user who created it, and an admin can deploy a
@@ -232,7 +187,7 @@ Run bot locally (against reachable Dockhand):
 
 ```bash
 export TELEGRAM_BOT_TOKEN=... DOCKHAND_URL=... DOCKHAND_API_TOKEN=... \
-       ALLOWED_CHAT_IDS=... ALLOWED_STACKS=...
+       ALLOWED_CHAT_IDS=... ALLOWED_STACKS=... DOCKHAND_ENV=1
 uv run python -m bot.main
 ```
 

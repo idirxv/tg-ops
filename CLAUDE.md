@@ -29,73 +29,41 @@ Layering, inner to outer — each module depends only on the ones above it:
 |---|---|
 | `bot/config.py` | Parses + validates all env vars into a frozen `Config` at startup; raises `ConfigError` |
 | `bot/stacks.py` | Pure domain model: parses Dockhand's `/api/stacks` payload into `Stack`/`Container`, derives `StackStatus` |
-| `bot/dockhand.py` | Blocking `requests` client for Dockhand (`DockhandClient`), raises `DockhandError` |
+| `bot/dockhand.py` | Blocking, thread-safe `requests` client for Dockhand (`DockhandClient`), raises `DockhandError` |
 | `bot/keyboards.py` | Inline keyboards + the `<action>\|<stack>` callback-data codec (`encode`/`decode`) |
-| `bot/sessions.py` | Pure domain model: parses the control service's `/sessions` payload into `Session` |
-| `bot/claude_version.py` | Pure domain model: parses `/version` and `/update` into `VersionCheck`/`UpdateResult`, compares versions numerically |
-| `bot/claude_host.py` | Blocking `requests` client for the Claude Host control service (`ClaudeHostClient`), raises `ClaudeHostError` |
 | `bot/auth.py` | Chat-ID allowlist gate |
-| `bot/handlers.py` | `/ping`, `/docker`, callback dispatch, HTML rendering |
-| `bot/claude_keyboards.py`, `bot/claude_handlers.py` | The optional `/claude` panel: `claude.<action>\|<arg>` codec + keyboards, and its handlers |
+| `bot/handlers.py` | `/ping`, `/status`, `/docker`, callback dispatch, HTML rendering |
 | `bot/main.py` | `build_application()` wiring + polling/webhook run modes |
 
 Key structural facts that span files:
 
 - **`DockhandClient` is blocking on purpose.** Every call from async handler code must go
   through `asyncio.to_thread` (see `handlers._fetch_stacks`, `_run_action`). Don't make the
-  client async; don't call it directly from a coroutine.
+  client async; don't call it directly from a coroutine. Because PTB runs with
+  `concurrent_updates(True)`, `DockhandClient` keeps one `requests.Session` per worker thread
+  via `threading.local()`, disables `trust_env`, and refuses HTTP redirects (`allow_redirects=False`).
 - **The auth gate is a `TypeHandler` in group `-1`**, registered before the default-group
   handlers in `build_application`. That's what makes it cover both messages and callback
   queries. Unauthorized updates raise `ApplicationHandlerStop` — silent drop, WARNING log.
 - **`keyboards.decode()` is the security boundary.** Callback data comes from the client and
   is forgeable, so every button press re-validates the action and re-checks the stack against
   `config.allowed_stacks` server-side. Never trust a stack name that didn't pass `decode`.
-- **State lives in `bot_data`, not module globals.** Handlers pull `config` and `client` via
-  the `_config()` / `_client()` helpers; there is no per-user conversation state, so any
+- **State lives in `bot_data`, not module globals.** Handlers pull `config`, `client`,
+  `started_at`, and `in_flight` via helpers; there is no per-user conversation state, so any
   message can be acted on at any time and stale messages just fail `decode`.
 - **Status is computed, not read.** `stacks.compute_status` derives 🟢/🟡/🔴 from
-  `containerDetails[].state` counts; Dockhand's own `status` field is only a fallback when the
+  `containerDetails[].state` counts (treating `restarting`/`paused`/`removing` as degraded 🟡
+  so Stop/Restart remain available); Dockhand's own `status` field is only a fallback when the
   container list is empty. Note the payload quirk: `containers` holds bare ids,
   `containerDetails` holds the objects.
 - **Rendering is HTML parse mode**, so every interpolated name/state goes through
-  `html.escape`. `_safe_edit` swallows Telegram's "message is not modified" `BadRequest`
-  (hit constantly by Refresh).
+  `html.escape`. `safe_edit` swallows Telegram's "message is not modified" `BadRequest`
+  (hit constantly by Refresh), `safe_answer` ignores expired callback queries, and `safe_delete`
+  falls back to clearing buttons when Telegram refuses deletion (e.g. messages older than 48h).
 - **Stop is the only confirmed action**: `Action.STOP` renders a confirm keyboard,
   `Action.CONFIRM_STOP` ("cstop") performs it. `_ACTIONS` maps the three executing actions to
-  Dockhand verbs + progress wording; while an action runs the message shows `⏳` with no
-  buttons to block double-taps.
-- **`/claude` is optional and separate.** It exists only when `Config.claude_host` is set
-  (`CLAUDE_CONTROL_URL` + `CLAUDE_CONTROL_TOKEN`, both or neither); `build_application` takes
-  the client as an optional third argument and registers the command and its
-  `^claude\.`-pattern `CallbackQueryHandler` only then. That handler must be added **before**
-  the catch-all stack `on_callback` (first match in a group wins). The client lives in
-  `bot_data["claude_host"]`, and like `DockhandClient` it is blocking, so use `asyncio.to_thread`.
-  The control service itself is in the home-services repo (`claude-code/control.py`); see
-  `docs/adr/0001-claude-host-control-service.md`. Its folder check is the real boundary for
-  "open a session in folder X": `claude_keyboards.decode` only checks the shape.
-  A session's `Activity` comes from the payload's `status`: `claude agents --json` gives one
-  only to sessions with a live process, so a missing `status` means **Retired** (its process
-  is gone without it being Closed, whatever the cause; Closed sessions drop out of the
-  payload). The main screen lists running sessions only; Retired ones sit behind a
-  "⏸️ Sessions Retired (N)" button (`claude.retired`, shown only when N ≥ 1) on a screen of
-  their own, where each gets a Resume button instead of Close (`claude stop` fails on
-  them): `POST /sessions/<id>/resume` runs `claude respawn`, and the service refuses it for
-  a session with a live process, which it would restart mid-turn. `respawn` exits 0 even
-  when the new process dies at once, so the service then waits up to ~10s for the session
-  to show a live process and answers 502 if it is still Retired; a second Resume of the
-  same session during that wait gets 409 instead of respawning it again. The bot re-reads the
-  sessions before resuming, so a stale Retired-screen button just refreshes the main
-  screen. A resumed session is live again, so Close works on it.
-  Each Retired row also has a 🗑 **Discard** button (`claude.discard` asks,
-  `claude.cdiscard` performs, Cancel goes to `claude.retired`): `POST /sessions/<id>/discard`
-  runs `claude rm`, deleting the conversation too. The service refuses it (409) for a
-  session with a live process or one mid-Resume, so a stale confirm can't delete a resumed
-  session. After Discard the panel stays on the Retired screen while any remain, else the
-  main screen.
-  **Check update** (`GET /version`) reports the Installed version and the newest release on
-  the host's channel (`latest: null` when that lookup fails); **Update** (`POST /update`)
-  runs `claude update` and carries no version in its callback data, so it can only ever go
-  to the newest. Running Sessions keep their version until Closed.
+  Dockhand verbs + progress wording; while an action runs, `in_flight` rejects concurrent
+  actions on the same stack and the message shows `⏳` with no buttons to block double-taps.
 - **Callback data is capped at 64 bytes by Telegram**, which is why `config._MAX_STACK_NAME_BYTES
   = 55` and stack names may not contain `|`. Changing the codec means revisiting both.
 
@@ -103,8 +71,7 @@ Key structural facts that span files:
 
 Required: `TELEGRAM_BOT_TOKEN`, `DOCKHAND_URL`, `DOCKHAND_API_TOKEN`, `ALLOWED_CHAT_IDS`,
 `ALLOWED_STACKS`, `DOCKHAND_ENV`. Optional: `LOG_LEVEL`, `BOT_MODE`, and in webhook mode
-`WEBHOOK_URL` (https only), `WEBHOOK_SECRET`, `WEBHOOK_PORT`; `CLAUDE_CONTROL_URL` and
-`CLAUDE_CONTROL_TOKEN` to enable `/claude`. See `.env.example` and the
+`WEBHOOK_URL` (https only), `WEBHOOK_SECRET`, `WEBHOOK_PORT`. See `.env.example` and the
 README table. Invalid config exits the process with code 1 before any network call.
 
 `DOCKHAND_ENV` must be the **numeric** environment id from `GET /api/environments` — Dockhand

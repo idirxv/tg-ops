@@ -1,6 +1,12 @@
 import pytest
 
-from bot.stacks import Container, StackStatus, compute_status, parse_stacks
+from bot.stacks import (
+    Container,
+    StackStatus,
+    compute_status,
+    container_status,
+    parse_stacks,
+)
 
 
 def test_all_running():
@@ -15,8 +21,23 @@ def test_mixed_is_partial():
     assert compute_status(["running", "exited"]) is StackStatus.PARTIAL
 
 
+@pytest.mark.parametrize("state", ["restarting", "paused", "removing"])
+def test_degraded_container_states_are_partial(state):
+    assert compute_status([state]) is StackStatus.PARTIAL
+    assert compute_status([state, "exited"]) is StackStatus.PARTIAL
+    assert container_status(state) is StackStatus.PARTIAL
+
+
+def test_container_status_running_and_stopped():
+    assert container_status("running") is StackStatus.RUNNING
+    assert container_status("exited") is StackStatus.STOPPED
+    assert container_status("created") is StackStatus.STOPPED
+
+
 def test_no_containers_uses_fallback():
     assert compute_status([], fallback="running") is StackStatus.RUNNING
+    assert compute_status([], fallback="restarting") is StackStatus.PARTIAL
+    assert compute_status([], fallback="degraded") is StackStatus.PARTIAL
     assert compute_status([], fallback="stopped") is StackStatus.STOPPED
     assert compute_status([]) is StackStatus.STOPPED
 
@@ -60,14 +81,31 @@ def test_parse_rejects_non_list_payload():
 
 
 def test_parse_tolerates_malformed_entries():
-    payload = ["junk", {"no_name": 1}, {"name": "media", "containerDetails": None}]
-    stacks = parse_stacks(payload, ["media"])
-    assert [s.name for s in stacks] == ["media"]
+    payload = [
+        "junk",
+        {"no_name": 1},
+        {"name": "media", "containerDetails": None},
+        {"name": "vpn", "containerDetails": 42},
+    ]
+    stacks = parse_stacks(payload, ["media", "vpn"])
+    assert [s.name for s in stacks] == ["media", "vpn"]
     assert stacks[0].status is StackStatus.STOPPED
+    assert stacks[1].status is StackStatus.STOPPED
+
+
+def test_parse_handles_null_container_fields():
+    payload = [
+        {
+            "name": "media",
+            "containerDetails": [{"name": None, "state": None}],
+        }
+    ]
+    stacks = parse_stacks(payload, ["media"])
+    assert stacks[0].containers == (Container("?", "unknown"),)
 
 
 def test_parse_ignores_container_id_strings():
-    """"containers" is a list of id strings, never container objects."""
+    """ "containers" is a list of id strings, never container objects."""
     payload = [{"name": "media", "status": "running", "containers": ["7a06218096"]}]
     stacks = parse_stacks(payload, ["media"])
     assert stacks[0].containers == ()

@@ -1,6 +1,6 @@
 import pytest
 
-from bot.config import ClaudeHost, Config, ConfigError, Webhook
+from bot.config import Config, ConfigError, Webhook
 
 
 def test_valid_config_parses(base_env):
@@ -22,11 +22,12 @@ def test_missing_vars_all_listed():
     assert "DOCKHAND_ENV" in msg
 
 
-def test_non_numeric_dockhand_env_rejected(base_env):
+@pytest.mark.parametrize("env_id", ["homeserver", "²", "٣"])
+def test_non_numeric_dockhand_env_rejected(base_env, env_id):
     """Dockhand matches ?env= against the environment id; a name silently
     returns an empty stack list."""
     with pytest.raises(ConfigError, match="DOCKHAND_ENV"):
-        Config.from_env(base_env | {"DOCKHAND_ENV": "homeserver"})
+        Config.from_env(base_env | {"DOCKHAND_ENV": env_id})
 
 
 def test_non_integer_chat_id_rejected(base_env):
@@ -96,9 +97,32 @@ def test_webhook_mode_requires_secret(webhook_env):
         Config.from_env(webhook_env)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://tgbot.example.com/t",
+        "https://",
+        "https://u:p@tgbot.example.com/t",
+        "https://tgbot.example.com/t?x=1",
+        "https://tgbot.example.com/t#frag",
+    ],
+)
+def test_invalid_webhook_url_rejected(webhook_env, url):
+    with pytest.raises(ConfigError, match="WEBHOOK_URL"):
+        Config.from_env(webhook_env | {"WEBHOOK_URL": url})
+
+
 def test_webhook_url_must_be_https(webhook_env):
     with pytest.raises(ConfigError, match="https"):
         Config.from_env(webhook_env | {"WEBHOOK_URL": "http://tgbot.example.com/t"})
+
+
+def test_webhook_url_trailing_slash_trimmed(webhook_env):
+    cfg = Config.from_env(
+        webhook_env | {"WEBHOOK_URL": "https://tgbot.example.com/telegram/"}
+    )
+    assert cfg.webhook.url == "https://tgbot.example.com/telegram"
+    assert cfg.webhook.path == "telegram"
 
 
 def test_webhook_secret_charset_enforced(webhook_env):
@@ -116,7 +140,16 @@ def test_webhook_port_rejected(webhook_env, port):
         Config.from_env(webhook_env | {"WEBHOOK_PORT": port})
 
 
-@pytest.mark.parametrize("url", ["dockhand:3000", "ftp://dockhand", "http://"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "dockhand:3000",
+        "ftp://dockhand",
+        "http://",
+        "http://dockhand:3000?a=1",
+        "http://dockhand:3000#frag",
+    ],
+)
 def test_invalid_dockhand_url_rejected(base_env, url):
     with pytest.raises(ConfigError, match="DOCKHAND_URL"):
         Config.from_env(base_env | {"DOCKHAND_URL": url})
@@ -135,37 +168,6 @@ def test_invalid_log_level_rejected(base_env):
 
 @pytest.mark.parametrize("var", ["ALLOWED_CHAT_IDS", "ALLOWED_STACKS"])
 def test_allowlist_of_only_separators_rejected(base_env, var):
-    """" , " passes the presence check but would silently allow nothing."""
+    """ " , " passes the presence check but would silently allow nothing."""
     with pytest.raises(ConfigError, match=var):
         Config.from_env(base_env | {var: " , "})
-
-
-def test_claude_host_disabled_by_default(base_env):
-    assert Config.from_env(base_env).claude_host is None
-
-
-def test_claude_host_parsed(base_env):
-    cfg = Config.from_env(
-        base_env
-        | {
-            "CLAUDE_CONTROL_URL": " http://claude-code:8080/ ",
-            "CLAUDE_CONTROL_TOKEN": " t ",
-        }
-    )
-    assert cfg.claude_host == ClaudeHost(url="http://claude-code:8080", token="t")
-
-
-@pytest.mark.parametrize("var", ["CLAUDE_CONTROL_URL", "CLAUDE_CONTROL_TOKEN"])
-def test_claude_host_vars_must_be_set_together(base_env, var):
-    with pytest.raises(ConfigError, match="set together"):
-        Config.from_env(base_env | {var: "x"})
-
-
-@pytest.mark.parametrize(
-    "url", ["claude-code:8080", "ftp://claude-code", "http://user:pw@claude-code:8080"]
-)
-def test_invalid_claude_control_url_rejected(base_env, url):
-    with pytest.raises(ConfigError, match="CLAUDE_CONTROL_URL"):
-        Config.from_env(
-            base_env | {"CLAUDE_CONTROL_URL": url, "CLAUDE_CONTROL_TOKEN": "t"}
-        )

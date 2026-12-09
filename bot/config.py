@@ -1,4 +1,5 @@
 """Environment-variable configuration for the bot."""
+
 from __future__ import annotations
 
 import os
@@ -52,14 +53,6 @@ class Webhook:
 
 
 @dataclass(frozen=True)
-class ClaudeHost:
-    """Control service of the Claude Host; built only when both vars are set."""
-
-    url: str
-    token: str
-
-
-@dataclass(frozen=True)
 class Config:
     telegram_bot_token: str
     dockhand_url: str
@@ -70,8 +63,6 @@ class Config:
     log_level: str
     # None selects polling mode; a Webhook selects webhook mode.
     webhook: Webhook | None = None
-    # None disables the /claude feature entirely.
-    claude_host: ClaudeHost | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Config:
@@ -93,7 +84,6 @@ class Config:
             dockhand_env=_parse_dockhand_env(env["DOCKHAND_ENV"]),
             log_level=_parse_log_level(env.get("LOG_LEVEL", "")),
             webhook=_parse_webhook(env),
-            claude_host=_parse_claude_host(env),
         )
 
 
@@ -125,33 +115,29 @@ def _parse_stacks(raw: str) -> tuple[str, ...]:
     return stacks
 
 
-def _parse_http_url(raw: str, name: str, example: str) -> str:
+def _parse_http_url(
+    raw: str,
+    name: str,
+    example: str,
+    *,
+    schemes: tuple[str, ...] = ("http", "https"),
+) -> str:
     url = raw.strip().rstrip("/")
     parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ConfigError(f"{name} must be an http(s) URL like {example}, got {url!r}")
+    if parts.scheme not in schemes or not parts.hostname:
+        scheme_desc = schemes[0] if len(schemes) == 1 else "http(s)"
+        raise ConfigError(
+            f"{name} must be an {scheme_desc} URL like {example}, got {url!r}"
+        )
     if parts.username or parts.password:
         raise ConfigError(f"{name} must not embed credentials")
+    if parts.query or parts.fragment:
+        raise ConfigError(f"{name} must not include a query string or fragment")
     return url
 
 
 def _parse_dockhand_url(raw: str) -> str:
     return _parse_http_url(raw, "DOCKHAND_URL", "http://dockhand:3000")
-
-
-def _parse_claude_host(env: Mapping[str, str]) -> ClaudeHost | None:
-    url = env.get("CLAUDE_CONTROL_URL", "").strip()
-    token = env.get("CLAUDE_CONTROL_TOKEN", "").strip()
-    if not url and not token:
-        return None
-    if not url or not token:
-        raise ConfigError(
-            "CLAUDE_CONTROL_URL and CLAUDE_CONTROL_TOKEN must be set together"
-        )
-    return ClaudeHost(
-        url=_parse_http_url(url, "CLAUDE_CONTROL_URL", "http://claude-code:8080"),
-        token=token,
-    )
 
 
 def _parse_log_level(raw: str) -> str:
@@ -163,7 +149,7 @@ def _parse_log_level(raw: str) -> str:
 
 def _parse_dockhand_env(raw: str) -> str:
     value = raw.strip()
-    if not value.isdigit():
+    if not (value.isascii() and value.isdigit()):
         raise ConfigError(
             "DOCKHAND_ENV must be the numeric Dockhand environment id "
             f"(see GET /api/environments), got {value!r}"
@@ -181,16 +167,20 @@ def _parse_webhook(env: Mapping[str, str]) -> Webhook | None:
     if mode is BotMode.POLLING:
         return None
 
-    url = env.get("WEBHOOK_URL", "").strip()
-    if not url:
+    raw_url = env.get("WEBHOOK_URL", "").strip()
+    if not raw_url:
         raise ConfigError("WEBHOOK_URL is required when BOT_MODE=webhook")
-    if not url.startswith("https://"):
-        raise ConfigError("WEBHOOK_URL must use https://")
+    url = _parse_http_url(
+        raw_url,
+        "WEBHOOK_URL",
+        "https://tgbot.example.com/telegram",
+        schemes=("https",),
+    )
 
     secret = env.get("WEBHOOK_SECRET", "").strip()
     if not secret:
         raise ConfigError("WEBHOOK_SECRET is required when BOT_MODE=webhook")
-    if not _SECRET_RE.match(secret):
+    if not _SECRET_RE.fullmatch(secret):
         raise ConfigError("WEBHOOK_SECRET must be 1-256 chars of A-Za-z0-9_-")
 
     return Webhook(url=url, secret=secret, port=_parse_port(env))

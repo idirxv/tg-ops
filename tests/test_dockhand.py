@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 import requests
 import responses
@@ -93,6 +95,60 @@ def test_read_timeout_raises_timeout(client):
     )
     with pytest.raises(DockhandTimeout, match="did not answer"):
         client.stack_action("media", "restart")
+
+
+@responses.activate
+def test_403_raises_permission_error(client):
+    responses.post(f"{BASE}/api/stacks/media/stop", status=403, json={})
+    with pytest.raises(DockhandError, match="403"):
+        client.stack_action("media", "stop")
+
+
+@responses.activate
+def test_redirect_not_followed_and_raises_on_action(client):
+    """A 302 to a login page must never turn into a 200 OK false success."""
+    responses.post(
+        f"{BASE}/api/stacks/media/stop",
+        status=302,
+        headers={"Location": f"{BASE}/login"},
+    )
+    with pytest.raises(DockhandError, match="redirect"):
+        client.stack_action("media", "stop")
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_redirect_raises_on_list(client):
+    responses.get(
+        f"{BASE}/api/stacks",
+        status=301,
+        headers={"Location": "https://other.example.com/api/stacks"},
+    )
+    with pytest.raises(DockhandError, match="redirect"):
+        client.list_stacks()
+
+
+def test_session_disables_trust_env_and_isolates_threads(client):
+    sessions = []
+    barrier = threading.Barrier(2)
+
+    def grab():
+        s = client._get_session()
+        sessions.append(s)
+        barrier.wait()
+
+    t1 = threading.Thread(target=grab)
+    t2 = threading.Thread(target=grab)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert len(sessions) == 2
+    assert sessions[0] is not sessions[1]
+    assert all(s.trust_env is False for s in sessions)
+    client.close()
+    assert client._sessions == []
 
 
 @responses.activate

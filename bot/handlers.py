@@ -1,16 +1,18 @@
-"""Telegram handlers: /ping, /docker commands, callback dispatch, rendering."""
+"""Telegram handlers: /ping, /status, /docker commands, callback dispatch, rendering."""
+
 from __future__ import annotations
 
 import asyncio
 import html
 import logging
+import time
 
 from telegram import CallbackQuery, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from bot.config import Config
+from bot.config import BotMode, Config
 from bot.dockhand import DockhandClient, DockhandError, DockhandTimeout
 from bot.keyboards import (
     Action,
@@ -21,7 +23,7 @@ from bot.keyboards import (
     stack_detail_keyboard,
     stack_list_keyboard,
 )
-from bot.stacks import STATUS_DOT, Stack, StackStatus, parse_stacks
+from bot.stacks import STATUS_DOT, Stack, StackStatus, container_status, parse_stacks
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +43,10 @@ def _client(context: ContextTypes.DEFAULT_TYPE) -> DockhandClient:
     return context.bot_data["client"]
 
 
+def _in_flight(context: ContextTypes.DEFAULT_TYPE) -> set[str]:
+    return context.bot_data.setdefault("in_flight", set())
+
+
 def render_list(stacks: list[Stack]) -> str:
     if not stacks:
         return "No controllable stacks found in Dockhand."
@@ -48,8 +54,7 @@ def render_list(stacks: list[Stack]) -> str:
 
 
 def _container_dot(state: str) -> str:
-    running = state == "running"
-    return STATUS_DOT[StackStatus.RUNNING if running else StackStatus.STOPPED]
+    return STATUS_DOT[container_status(state)]
 
 
 def render_detail(stack: Stack) -> str:
@@ -67,14 +72,76 @@ def render_detail(stack: Stack) -> str:
     return "\n".join(lines)
 
 
+def format_uptime(seconds: float) -> str:
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days:
+        return f"{days}d {hours}h {minutes}m"
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def render_status(
+    config: Config,
+    uptime_seconds: float,
+    stacks: list[Stack] | None,
+    error: str | None = None,
+) -> str:
+    mode = (
+        BotMode.WEBHOOK.value if config.webhook is not None else BotMode.POLLING.value
+    )
+    lines = [
+        "<b>Bot status</b>",
+        f"Mode: <code>{mode}</code>",
+        f"Uptime: <code>{format_uptime(uptime_seconds)}</code>",
+    ]
+    if error is not None or stacks is None:
+        detail = html.escape(error or "unknown error")
+        lines.append(f"Dockhand: 🔴 {detail}")
+        return "\n".join(lines)
+
+    lines.append("Dockhand: 🟢 reachable")
+    total = len(config.allowed_stacks)
+    running = sum(s.status is StackStatus.RUNNING for s in stacks)
+    partial = sum(s.status is StackStatus.PARTIAL for s in stacks)
+    stopped = sum(s.status is StackStatus.STOPPED for s in stacks)
+    missing = total - len(stacks)
+    breakdown: list[str] = []
+    if partial:
+        breakdown.append(f"{partial} partial")
+    if stopped:
+        breakdown.append(f"{stopped} stopped")
+    if missing > 0:
+        breakdown.append(f"{missing} not found")
+    suffix = f" ({', '.join(breakdown)})" if breakdown else ""
+    lines.append(f"Stacks: <b>{running}/{total}</b> running{suffix}")
+    return "\n".join(lines)
+
+
 async def _fetch_stacks(context: ContextTypes.DEFAULT_TYPE) -> list[Stack]:
     payload = await asyncio.to_thread(_client(context).list_stacks)
     return parse_stacks(payload, _config(context).allowed_stacks)
 
 
-async def _fetch_stack(context: ContextTypes.DEFAULT_TYPE, name: str) -> Stack | None:
-    stacks = await _fetch_stacks(context)
-    return next((s for s in stacks if s.name == name), None)
+async def safe_answer(
+    query: CallbackQuery, text: str | None = None, *, show_alert: bool = False
+) -> None:
+    """Answer a callback query, ignoring stale/expired query errors."""
+    try:
+        if text is None and not show_alert:
+            await query.answer()
+        else:
+            await query.answer(text, show_alert=show_alert)
+    except BadRequest as exc:
+        msg = str(exc).lower()
+        if "query is too old" not in msg and "query id is invalid" not in msg:
+            raise
+        log.debug("Ignoring expired callback query: %s", exc)
 
 
 async def safe_edit(
@@ -91,6 +158,20 @@ async def safe_edit(
             raise
 
 
+async def safe_delete(query: CallbackQuery) -> None:
+    """Delete the callback message, falling back to clearing buttons when
+    Telegram refuses (e.g. messages older than 48 hours)."""
+    try:
+        await query.delete_message()
+    except BadRequest as exc:
+        if "not found" in str(exc).lower():
+            return
+        log.debug("Could not delete message, clearing buttons instead: %s", exc)
+        await safe_edit(query, "Panel closed.", None)
+    except TypeError:
+        log.debug("Message is inaccessible, cannot delete")
+
+
 async def _show_list(query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE) -> None:
     stacks = await _fetch_stacks(context)
     await safe_edit(query, render_list(stacks), stack_list_keyboard(stacks))
@@ -99,12 +180,13 @@ async def _show_list(query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE) -
 async def _show_detail(
     query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE, name: str
 ) -> None:
-    stack = await _fetch_stack(context, name)
+    stacks = await _fetch_stacks(context)
+    stack = next((s for s in stacks if s.name == name), None)
     if stack is None:
         await safe_edit(
             query,
             f"⚠️ Stack <b>{html.escape(name)}</b> not found in Dockhand.",
-            stack_list_keyboard([]),
+            stack_list_keyboard(stacks),
         )
         return
     await safe_edit(query, render_detail(stack), stack_detail_keyboard(stack))
@@ -146,7 +228,16 @@ async def _run_action(
         log.warning("Action %s on stack %r failed: %s", verb, name, exc)
         raise
     log.info("Action %s on stack %r succeeded", verb, name)
-    await _show_detail(query, context, name)
+    try:
+        await _show_detail(query, context, name)
+    except (DockhandError, ValueError) as exc:
+        log.warning("Post-%s refresh on stack %r failed: %s", verb, name, exc)
+        await safe_edit(
+            query,
+            f"✅ {verb.capitalize()} succeeded for <b>{html.escape(name)}</b>, "
+            f"but failed to refresh: {html.escape(str(exc))}",
+            error_keyboard(name),
+        )
 
 
 async def cmd_ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -154,6 +245,23 @@ async def cmd_ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if message is None:  # CommandHandler always carries one
         return
     await message.reply_text("Pong")
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:  # CommandHandler always carries one
+        return
+    config = _config(context)
+    started_at: float | None = context.bot_data.get("started_at")
+    uptime = 0.0 if started_at is None else time.monotonic() - started_at
+    try:
+        stacks = await _fetch_stacks(context)
+    except (DockhandError, ValueError) as exc:
+        log.error("/status failed to reach Dockhand: %s", exc)
+        text = render_status(config, uptime, None, error=str(exc))
+    else:
+        text = render_status(config, uptime, stacks)
+    await message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
 async def cmd_docker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -164,7 +272,7 @@ async def cmd_docker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         stacks = await _fetch_stacks(context)
     except (DockhandError, ValueError) as exc:
         log.error("/docker failed: %s", exc)
-        await message.reply_text(f"⚠️ {exc}")
+        await message.reply_text(f"⚠️ {exc}", reply_markup=error_keyboard())
         return
     await message.reply_text(
         render_list(stacks),
@@ -184,10 +292,32 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         log.warning(
             "Rejected callback from chat_id=%s: %s", chat.id if chat else "?", exc
         )
-        await query.answer("Expired or invalid — send /docker", show_alert=True)
+        await safe_answer(query, "Expired or invalid — send /docker", show_alert=True)
         return
 
-    await query.answer()
+    if action in _ACTIONS:
+        in_flight = _in_flight(context)
+        if stack_name in in_flight:
+            await safe_answer(
+                query,
+                f"An action is already running on {stack_name}",
+                show_alert=True,
+            )
+            return
+        in_flight.add(stack_name)
+        try:
+            await safe_answer(query)
+            await _run_action(query, context, action, stack_name)
+        except (DockhandError, ValueError) as exc:
+            log.error("Callback %r failed: %s", query.data, exc)
+            await safe_edit(
+                query, f"⚠️ {html.escape(str(exc))}", error_keyboard(stack_name)
+            )
+        finally:
+            in_flight.discard(stack_name)
+        return
+
+    await safe_answer(query)
     try:
         if action is Action.LIST:
             await _show_list(query, context)
@@ -200,14 +330,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 confirm_stop_keyboard(stack_name),
             )
         elif action is Action.EXIT:
-            await query.delete_message()
-        else:  # START, CONFIRM_STOP, RESTART — validated by decode()
-            await _run_action(query, context, action, stack_name)
+            await safe_delete(query)
     except (DockhandError, ValueError) as exc:
         log.error("Callback %r failed: %s", query.data, exc)
-        await safe_edit(
-            query, f"⚠️ {html.escape(str(exc))}", error_keyboard(stack_name)
-        )
+        await safe_edit(query, f"⚠️ {html.escape(str(exc))}", error_keyboard(stack_name))
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:

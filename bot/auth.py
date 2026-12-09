@@ -4,6 +4,7 @@ The gate runs as a ``TypeHandler`` in group -1, before all other handlers,
 so it covers messages AND callback queries. Unauthorized updates are
 dropped silently (no reply) and logged.
 """
+
 from __future__ import annotations
 
 import logging
