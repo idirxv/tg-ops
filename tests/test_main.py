@@ -1,13 +1,21 @@
 import asyncio
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from telegram import Update
+from telegram.error import TelegramError
 from telegram.ext import CallbackQueryHandler, CommandHandler, TypeHandler
 from telegram.ext._utils.webhookhandler import WebhookAppClass, WebhookServer
 from tornado.httpserver import HTTPServer
 
-from bot.main import WEBHOOK_MAX_BODY_BYTES, build_application, limit_webhook_body_size
+from bot.main import (
+    BOT_COMMANDS,
+    WEBHOOK_MAX_BODY_BYTES,
+    build_application,
+    limit_webhook_body_size,
+    register_commands,
+)
 
 
 def test_build_application_wires_everything(config):
@@ -15,6 +23,7 @@ def test_build_application_wires_everything(config):
     assert app.bot_data["config"] is config
     assert isinstance(app.bot_data["started_at"], float)
     assert app.update_processor.max_concurrent_updates > 1
+    assert app.post_init is register_commands
     # auth gate runs first, in its own group before all others
     assert min(app.handlers) == -1
     assert isinstance(app.handlers[-1][0], TypeHandler)
@@ -30,6 +39,33 @@ def test_start_command_lists_stacks(config):
         *(h.commands for h in app.handlers[0] if isinstance(h, CommandHandler))
     )
     assert {"start", "docker", "ping", "status"} <= commands
+    assert {c.command for c in BOT_COMMANDS} <= commands
+
+
+async def test_register_commands_sets_bot_menu(config, monkeypatch):
+    app = build_application(config, MagicMock())
+    set_commands = AsyncMock()
+    monkeypatch.setattr(type(app.bot), "set_my_commands", set_commands)
+
+    await register_commands(app)
+
+    set_commands.assert_awaited_once_with(BOT_COMMANDS)
+
+
+async def test_register_commands_logs_and_continues_on_telegram_error(
+    config, monkeypatch, caplog
+):
+    app = build_application(config, MagicMock())
+    monkeypatch.setattr(
+        type(app.bot),
+        "set_my_commands",
+        AsyncMock(side_effect=TelegramError("rate limited")),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        await register_commands(app)
+
+    assert "Failed to register Telegram command menu" in caplog.text
 
 
 async def test_unauthorized_callback_never_reaches_handlers(config, monkeypatch):

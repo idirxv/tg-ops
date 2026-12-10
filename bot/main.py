@@ -7,7 +7,8 @@ import sys
 import time
 from typing import Any
 
-from telegram import Update
+from telegram import BotCommand, Update
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -25,6 +26,20 @@ log = logging.getLogger(__name__)
 
 # Telegram updates are a few KB; 1 MiB leaves ample headroom.
 WEBHOOK_MAX_BODY_BYTES = 1024 * 1024
+
+BOT_COMMANDS = (
+    BotCommand("docker", "List stacks"),
+    BotCommand("status", "Bot and Dockhand status"),
+    BotCommand("ping", "Liveness check"),
+)
+
+
+async def register_commands(app: Application) -> None:
+    """Register the slash-command menu with Telegram on startup."""
+    try:
+        await app.bot.set_my_commands(BOT_COMMANDS)
+    except TelegramError as exc:
+        log.warning("Failed to register Telegram command menu: %s", exc)
 
 
 def limit_webhook_body_size(max_bytes: int = WEBHOOK_MAX_BODY_BYTES) -> None:
@@ -46,6 +61,7 @@ def build_application(
         Application.builder()
         .token(config.telegram_bot_token)
         .concurrent_updates(True)
+        .post_init(register_commands)
         .build()
     )
     app.bot_data["config"] = config

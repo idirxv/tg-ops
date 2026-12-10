@@ -40,11 +40,10 @@ Status legend:
 ### 1. Create Telegram bot
 
 1. Message [@BotFather](https://t.me/BotFather), send `/newbot`, follow
-   prompts, copy token.
-2. Optional: `/setcommands` with `docker - list stacks`,
-   `status - bot and Dockhand status`, and `ping - liveness check` for a
-   nicer menu (`/start` also lists stacks).
-3. Recommended: `/setjoingroups` → **Disable**, so nobody can add the bot
+   prompts, copy token. The bot registers its `/` command menu
+   (`docker`, `status`, `ping`) with Telegram automatically on startup
+   (`/start` also lists stacks).
+2. Recommended: `/setjoingroups` → **Disable**, so nobody can add the bot
    to a group, unless you really want to use it from a group (see
    [Security](#security)).
 
